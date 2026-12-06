@@ -99,7 +99,7 @@
     "stylelint-order": "^6.0.3",
     "stylelint-prettier": "^5.0.2",
     "tabbable": "^6.1.2",
-    "terser": "^5.19.0",
+    "terser": "^5.51.3",
     "terser-webpack-plugin": "^5.3.9",
     "transliteration": "^2.3.5",
     "tua-body-scroll-lock": "^1.4.0",
