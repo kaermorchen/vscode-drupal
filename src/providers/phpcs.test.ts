@@ -2,6 +2,7 @@ import assert from "assert/strict";
 import { describe, it } from "mocha";
 import { workspace, Uri, TextDocument } from "vscode";
 import { spawn } from "child_process";
+import { EventEmitter } from "events";
 import { PHPCSProvider } from "./phpcs";
 import { DrupalWorkspace } from "../base/drupal-workspace";
 
@@ -71,8 +72,10 @@ describe("src/providers/phpcs", () => {
     let capturedFilePath: string | null = null;
     (spawn as any) = (executablePath: string, args: string[], options: any) => {
       spawned = true;
-      // Capture the file path from args (last argument)
-      capturedFilePath = args[args.length - 1];
+      // Capture the file path from args
+      capturedFilePath = args
+        .find((arg) => arg.startsWith("--stdin-path="))!
+        .replace("--stdin-path=", "");
       // Return a mock child process that emits JSON output
       const listeners: { [event: string]: Function[] } = {
         close: [],
@@ -177,5 +180,106 @@ describe("src/providers/phpcs", () => {
       await config.update("enabled", originalEnabled, true);
       await config.update("args", originalArgs, true);
     }
+  });
+
+  const uri = Uri.joinPath(
+    workspace.workspaceFolders![0].uri,
+    "web/core/modules/node/node.module",
+  );
+
+  // Validates node.module, phpcs answers with the given output
+  const validate = async (stdout: string, stderr: string) => {
+    const originalSpawn = spawn;
+    let spawnArgs: string[] = [];
+    let spawnOptions: any;
+    (spawn as any) = (executablePath: string, args: string[], options: any) => {
+      const mockProcess: any = new EventEmitter();
+      spawnArgs = args;
+      spawnOptions = options;
+      mockProcess.stdout = new EventEmitter();
+      mockProcess.stderr = new EventEmitter();
+      mockProcess.stdin = {
+        write: () => {},
+        end: () => {
+          setImmediate(() => {
+            if (stdout) {
+              mockProcess.stdout.emit("data", stdout);
+            }
+            if (stderr) {
+              mockProcess.stderr.emit("data", stderr);
+            }
+            mockProcess.emit("close", 0);
+          });
+        },
+      };
+      return mockProcess;
+    };
+
+    try {
+      const drupalWorkspace = new DrupalWorkspace(
+        workspace.workspaceFolders![0],
+      );
+      const provider = drupalWorkspace.disposables.find(
+        (d) => d instanceof PHPCSProvider,
+      ) as PHPCSProvider;
+
+      await provider.validate(await workspace.openTextDocument(uri));
+
+      const diagnostics = provider.collection.get(uri) ?? [];
+
+      return { spawnArgs, spawnOptions, diagnostics };
+    } finally {
+      (spawn as any) = originalSpawn;
+    }
+  };
+
+  const message = {
+    message: "Missing file doc comment",
+    source: "Drupal.Commenting.FileComment",
+    severity: 5,
+    fixable: false,
+    type: "ERROR",
+    line: 1,
+    column: 1,
+  };
+  const tests = [
+    {
+      title: "Should use the only file of the report if its path is shortened",
+      stdout: { files: { "modules/foo.module": { messages: [message] } } },
+      stderr: "",
+      count: 1,
+    },
+    {
+      title: "Should not create diagnostics for a file excluded by phpcs 3",
+      stdout: { files: {} },
+      stderr: "",
+      count: 0,
+    },
+    {
+      title: "Should not create diagnostics for a file excluded by phpcs 4",
+      stdout: null,
+      stderr: "ERROR: No files were checked.\n",
+      count: 0,
+    },
+  ];
+
+  tests.forEach(({ title, stdout, stderr, count }) => {
+    it(title, async () => {
+      const { spawnArgs, diagnostics } = await validate(
+        stdout ? JSON.stringify(stdout) : "",
+        stderr,
+      );
+
+      assert.ok(spawnArgs.includes(`--stdin-path=${uri.fsPath}`));
+      assert.ok(spawnArgs.includes("--extensions=module"));
+      assert.equal(spawnArgs.at(-1), "-");
+      assert.equal(diagnostics.length, count);
+    });
+  });
+
+  it("Should run phpcs in the workspace folder", async () => {
+    const { spawnOptions } = await validate('{"files":{}}', "");
+
+    assert.equal(spawnOptions.cwd, workspace.workspaceFolders![0].uri.fsPath);
   });
 });
