@@ -1,4 +1,5 @@
 import { spawn } from "child_process";
+import { extname } from "path";
 import {
   Diagnostic,
   DiagnosticSeverity,
@@ -120,12 +121,22 @@ export class PHPCSProvider extends DrupalWorkspaceProvider {
     }
 
     return new Promise((resolve, reject) => {
-      const filePath = document.uri.path;
+      const filePath = document.uri.fsPath;
       const spawnOptions = {
+        cwd: this.drupalWorkspace.workspaceFolder.uri.fsPath,
         encoding: "utf8",
         timeout: 1000 * 60 * 1, // 1 minute
       };
-      const args = [...config.get("args", []), "-q", "--report=json", filePath];
+      const args = [
+        ...config.get("args", []),
+        "-q",
+        "--report=json",
+        // phpcs applies --ignore and exclude-pattern only if it knows the path.
+        // It then also skips unknown extensions, such as .module or .twig.
+        `--stdin-path=${filePath}`,
+        `--extensions=${extname(filePath).substring(1)}`,
+        "-",
+      ];
 
       // TODO: add abort signal
       const process = spawn(executablePath, args, spawnOptions);
@@ -149,7 +160,10 @@ export class PHPCSProvider extends DrupalWorkspaceProvider {
       });
 
       process.on("close", (code) => {
-        if (stderr) {
+        if (/No files were checked/.test(stderr.toString())) {
+          // phpcs 4 reports an excluded file as an error
+          resolve();
+        } else if (stderr) {
           this.logError(`Exit code ${code}: ${stderr}`);
           reject();
         } else if (result) {
@@ -162,8 +176,11 @@ export class PHPCSProvider extends DrupalWorkspaceProvider {
           try {
             const json = JSON.parse(result);
             const diagnostics: Diagnostic[] = [];
-            const messages: LinterMessage[] | undefined =
-              json?.files?.[filePath]?.messages ?? json?.files?.STDIN?.messages;
+            // An excluded file is not listed, and basepath shortens the path
+            const [file] = Object.values<{ messages: LinterMessage[] }>(
+              json.files,
+            );
+            const messages = file ? file.messages : [];
 
             if (!Array.isArray(messages)) {
               throw new Error("Responce messages is not an array");
